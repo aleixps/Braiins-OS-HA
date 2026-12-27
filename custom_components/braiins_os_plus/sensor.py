@@ -90,20 +90,33 @@ async def async_setup_entry(
 
     sensors = []
 
+    hashboards = (coordinator.data.get("hashboards") or []) if coordinator.data else []
+    has_water_inlet = any(
+        _board_temp(board, "lowest_water_inlet_temp") is not None
+        for board in hashboards
+    )
+    has_water_outlet = any(
+        _board_temp(board, "highest_water_outlet_temp") is not None
+        for board in hashboards
+    )
+
     # Create sensors for each hashboard if data is available on first load
-    if coordinator.data and "hashboards" in coordinator.data:
-        for board in coordinator.data.get("hashboards", []):
-            board_id = board.get("id")
-            if board_id is not None:
-                sensors.extend(
-                    [
-                        HashboardChipTempSensor(coordinator, board_id),
-                        HashboardBoardTempSensor(coordinator, board_id),
-                        HashboardInletTempSensor(coordinator, board_id),
-                        HashboardOutletTempSensor(coordinator, board_id),
-                        HashboardHashrateSensor(coordinator, board_id),
-                    ]
-                )
+    for board in hashboards:
+        board_id = board.get("id") if isinstance(board, dict) else None
+        if board_id is not None:
+            sensors.extend(
+                [
+                    HashboardChipTempSensor(coordinator, board_id),
+                    HashboardBoardTempSensor(coordinator, board_id),
+                    HashboardInletTempSensor(coordinator, board_id),
+                    HashboardOutletTempSensor(coordinator, board_id),
+                    HashboardHashrateSensor(coordinator, board_id),
+                ]
+            )
+            if has_water_inlet:
+                sensors.append(HashboardWaterInletTempSensor(coordinator, board_id))
+            if has_water_outlet:
+                sensors.append(HashboardWaterOutletTempSensor(coordinator, board_id))
 
     # --- Per-Fan Sensors ---
     if coordinator.data and (cooling := coordinator.data.get("cooling")):
@@ -136,6 +149,11 @@ async def async_setup_entry(
             ActivePoolSensor(coordinator),
         ]
     )
+
+    if has_water_inlet:
+        sensors.append(LowestWaterInletTempSensor(coordinator))
+    if has_water_outlet:
+        sensors.append(HighestWaterOutletTempSensor(coordinator))
 
     async_add_entities(sensors)
 
@@ -559,29 +577,29 @@ class HighestBoardTempSensor(BraiinsSensor):
         return max(temps) if temps else None
 
 
-def _board_temp(board: dict[str, Any] | None, *keys: str) -> float | None:
-    """Return the first available temperature in degrees C from a hashboard for the given keys."""
-    if not board:
+def _board_temp(board: dict[str, Any] | None, key: str) -> float | None:
+    """Return a temperature in degrees C from a hashboard for the given key."""
+    if not isinstance(board, dict):
         return None
-    for key in keys:
-        if (temp := board.get(key)) and (val := temp.get("degree_c")) is not None:
-            return float(val)
+    temp = board.get(key)
+    if isinstance(temp, dict) and (val := temp.get("degree_c")) is not None:
+        return float(val)
     return None
 
 
-def _board_temps(coordinator, *keys: str) -> list[float]:
+def _board_temps(coordinator, key: str) -> list[float]:
     """Return a per-board temperature field in degrees C across all boards."""
     if not coordinator.data:
         return []
     return [
         val
         for board in coordinator.data.get("hashboards") or []
-        if (val := _board_temp(board, *keys)) is not None
+        if (val := _board_temp(board, key)) is not None
     ]
 
 
 class LowestInletTempSensor(BraiinsSensor):
-    """Sensor for the lowest air or water inlet temperature across all boards."""
+    """Sensor for the lowest air/board inlet temperature across all boards."""
 
     def __init__(self, coordinator) -> None:
         """Initialize the lowest inlet temperature sensor."""
@@ -594,14 +612,12 @@ class LowestInletTempSensor(BraiinsSensor):
     @property
     def native_value(self) -> float | None:
         """Return the lowest inlet temperature across all boards."""
-        temps = _board_temps(
-            self.coordinator, "lowest_inlet_temp", "lowest_water_inlet_temp"
-        )
+        temps = _board_temps(self.coordinator, "lowest_inlet_temp")
         return min(temps) if temps else None
 
 
 class HighestOutletTempSensor(BraiinsSensor):
-    """Sensor for the highest air or water outlet temperature across all boards."""
+    """Sensor for the highest air/board outlet temperature across all boards."""
 
     def __init__(self, coordinator) -> None:
         """Initialize the highest outlet temperature sensor."""
@@ -614,9 +630,43 @@ class HighestOutletTempSensor(BraiinsSensor):
     @property
     def native_value(self) -> float | None:
         """Return the highest outlet temperature across all boards."""
-        temps = _board_temps(
-            self.coordinator, "highest_outlet_temp", "highest_water_outlet_temp"
-        )
+        temps = _board_temps(self.coordinator, "highest_outlet_temp")
+        return max(temps) if temps else None
+
+
+class LowestWaterInletTempSensor(BraiinsSensor):
+    """Sensor for the lowest water inlet temperature across all boards (hydro miners)."""
+
+    def __init__(self, coordinator) -> None:
+        """Initialize the lowest water inlet temperature sensor."""
+        super().__init__(coordinator, "lowest_water_inlet_temp")
+        self._attr_name = "Water Inlet Temperature"
+        self._attr_device_class = SensorDeviceClass.TEMPERATURE
+        self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+        self._attr_state_class = SensorStateClass.MEASUREMENT
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the lowest water inlet temperature across all boards."""
+        temps = _board_temps(self.coordinator, "lowest_water_inlet_temp")
+        return min(temps) if temps else None
+
+
+class HighestWaterOutletTempSensor(BraiinsSensor):
+    """Sensor for the highest water outlet temperature across all boards (hydro miners)."""
+
+    def __init__(self, coordinator) -> None:
+        """Initialize the highest water outlet temperature sensor."""
+        super().__init__(coordinator, "highest_water_outlet_temp")
+        self._attr_name = "Water Outlet Temperature"
+        self._attr_device_class = SensorDeviceClass.TEMPERATURE
+        self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+        self._attr_state_class = SensorStateClass.MEASUREMENT
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the highest water outlet temperature across all boards."""
+        temps = _board_temps(self.coordinator, "highest_water_outlet_temp")
         return max(temps) if temps else None
 
 
@@ -688,7 +738,7 @@ class HashboardBoardTempSensor(HashboardSensor):
 
 
 class HashboardInletTempSensor(HashboardSensor):
-    """Sensor for a single hashboard's lowest air or water inlet temperature."""
+    """Sensor for a single hashboard's lowest air/board inlet temperature."""
 
     def __init__(self, coordinator, board_id: str) -> None:
         """Initialize the hashboard inlet temperature sensor."""
@@ -701,13 +751,11 @@ class HashboardInletTempSensor(HashboardSensor):
     @property
     def native_value(self) -> float | None:
         """Return the lowest inlet temperature for this hashboard."""
-        return _board_temp(
-            self.board_data, "lowest_inlet_temp", "lowest_water_inlet_temp"
-        )
+        return _board_temp(self.board_data, "lowest_inlet_temp")
 
 
 class HashboardOutletTempSensor(HashboardSensor):
-    """Sensor for a single hashboard's highest air or water outlet temperature."""
+    """Sensor for a single hashboard's highest air/board outlet temperature."""
 
     def __init__(self, coordinator, board_id: str) -> None:
         """Initialize the hashboard outlet temperature sensor."""
@@ -720,9 +768,41 @@ class HashboardOutletTempSensor(HashboardSensor):
     @property
     def native_value(self) -> float | None:
         """Return the highest outlet temperature for this hashboard."""
-        return _board_temp(
-            self.board_data, "highest_outlet_temp", "highest_water_outlet_temp"
-        )
+        return _board_temp(self.board_data, "highest_outlet_temp")
+
+
+class HashboardWaterInletTempSensor(HashboardSensor):
+    """Sensor for a single hashboard's lowest water inlet temperature (hydro miners)."""
+
+    def __init__(self, coordinator, board_id: str) -> None:
+        """Initialize the hashboard water inlet temperature sensor."""
+        super().__init__(coordinator, board_id, "water_inlet_temp")
+        self._attr_name = f"Hashboard {board_id} Water Inlet Temp"
+        self._attr_device_class = SensorDeviceClass.TEMPERATURE
+        self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+        self._attr_state_class = SensorStateClass.MEASUREMENT
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the lowest water inlet temperature for this hashboard."""
+        return _board_temp(self.board_data, "lowest_water_inlet_temp")
+
+
+class HashboardWaterOutletTempSensor(HashboardSensor):
+    """Sensor for a single hashboard's highest water outlet temperature (hydro miners)."""
+
+    def __init__(self, coordinator, board_id: str) -> None:
+        """Initialize the hashboard water outlet temperature sensor."""
+        super().__init__(coordinator, board_id, "water_outlet_temp")
+        self._attr_name = f"Hashboard {board_id} Water Outlet Temp"
+        self._attr_device_class = SensorDeviceClass.TEMPERATURE
+        self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+        self._attr_state_class = SensorStateClass.MEASUREMENT
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the highest water outlet temperature for this hashboard."""
+        return _board_temp(self.board_data, "highest_water_outlet_temp")
 
 
 class HashboardHashrateSensor(HashboardSensor):
